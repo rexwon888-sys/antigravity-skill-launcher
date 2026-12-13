@@ -133,6 +133,8 @@ user32.IsIconic.argtypes = [wintypes.HWND]
 user32.IsIconic.restype = wintypes.BOOL
 user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.ShowWindow.restype = wintypes.BOOL
+user32.BringWindowToTop.argtypes = [wintypes.HWND]
+user32.BringWindowToTop.restype = wintypes.BOOL
 user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 user32.SetForegroundWindow.restype = wintypes.BOOL
 user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
@@ -182,8 +184,20 @@ def get_process_name_for_hwnd(hwnd: int) -> str:
     return ""
 
 
+_LAST_HWND_CACHE: tuple[int, bool, float] = (0, False, 0.0)
+
+
 def is_antigravity_hwnd(hwnd: int) -> bool:
-    return get_process_name_for_hwnd(hwnd) == "antigravity.exe"
+    global _LAST_HWND_CACHE
+    if not hwnd:
+        return False
+    now = time.monotonic()
+    cached_hwnd, cached_ok, cached_ts = _LAST_HWND_CACHE
+    if hwnd == cached_hwnd and (now - cached_ts) < 1.0:
+        return cached_ok
+    ok = get_process_name_for_hwnd(hwnd) == "antigravity.exe"
+    _LAST_HWND_CACHE = (hwnd, ok, now)
+    return ok
 
 
 def find_antigravity_hwnd() -> int:
@@ -285,31 +299,35 @@ def _send_key_combo(vks: list[int]) -> None:
     user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
 
 
-def send_escape_and_backspace() -> None:
-    """Close native '/' menu (if open) and erase the first '/' character."""
-    _send_key_combo([VK_ESCAPE])
-    time.sleep(0.03)
-    _send_key_combo([VK_BACK])
-
-
-def activate_hwnd(hwnd: int) -> None:
+def is_foreground_hwnd(hwnd: int) -> bool:
     if not hwnd:
-        return
+        return False
+    return int(user32.GetForegroundWindow() or 0) == int(hwnd)
+
+
+def activate_hwnd(hwnd: int) -> bool:
+    if not hwnd:
+        return False
     if user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, SW_RESTORE)
+    if is_foreground_hwnd(hwnd):
+        return True
     fg = user32.GetForegroundWindow()
-    if fg == hwnd:
-        return
     fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    target_tid = user32.GetWindowThreadProcessId(hwnd, None)
     cur_tid = kernel32.GetCurrentThreadId()
-    attached = False
-    if fg_tid and fg_tid != cur_tid:
-        attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+    attached_tids: list[int] = []
+    for tid in (fg_tid, target_tid):
+        if tid and tid != cur_tid and tid not in attached_tids:
+            if user32.AttachThreadInput(cur_tid, tid, True):
+                attached_tids.append(tid)
     try:
+        user32.BringWindowToTop(hwnd)
         user32.SetForegroundWindow(hwnd)
     finally:
-        if attached:
-            user32.AttachThreadInput(cur_tid, fg_tid, False)
+        for tid in reversed(attached_tids):
+            user32.AttachThreadInput(cur_tid, tid, False)
+    return is_foreground_hwnd(hwnd)
 
 
 def send_ctrl_v() -> None:

@@ -361,6 +361,7 @@ def scan_all_skills(extra_dirs: list[str] | None = None) -> list[dict[str, Any]]
                 "pluginName": "Antigravity",
                 "filePath": "",
                 "kind": "slash_command",
+                "searchBlob": f"{cmd['name']} {cmd['shortDesc']} {cmd['description']} antigravity".lower(),
             }
         )
 
@@ -404,14 +405,19 @@ def scan_all_skills(extra_dirs: list[str] | None = None) -> list[dict[str, Any]]
                     "pluginName": root["pluginName"],
                     "filePath": str(skill_md),
                     "kind": "skill",
+                    "searchBlob": f"{name} {_summarize_desc(name, desc)} {desc} {root['pluginName']}".lower(),
                 }
             )
 
     return items
 
 
-def build_catalog(state: dict[str, Any]) -> dict[str, Any]:
-    raw_items = scan_all_skills(state.get("extraDirs", []))
+def build_catalog(
+    state: dict[str, Any],
+    raw_items: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    if raw_items is None:
+        raw_items = scan_all_skills(state.get("extraDirs", []))
     fav_set = set(state.get("favorites", []))
     fav_order = {sid: idx for idx, sid in enumerate(state.get("favorites", []))}
     dis_set = set(state.get("disabledSkills", []))
@@ -424,9 +430,13 @@ def build_catalog(state: dict[str, Any]) -> dict[str, Any]:
     for item in raw_items:
         ov = overrides.get(item["id"], "")
         cat = ov if (ov in BUILTIN_CATEGORY_IDS or ov in custom_cat_ids) else item["autoCategory"]
+        blob = item.get("searchBlob")
+        if blob is None:
+            blob = f"{item['name']} {item['shortDesc']} {item['description']} {item.get('pluginName', '')}".lower()
         skills.append(
             {
                 **item,
+                "searchBlob": blob,
                 "category": cat,
                 "isFavorite": item["id"] in fav_set,
                 "isDisabled": item["id"] in dis_set,
@@ -492,12 +502,20 @@ def build_catalog(state: dict[str, Any]) -> dict[str, Any]:
         },
         "categories": categories,
         "skills": skills,
+        "rawItems": raw_items,
     }
 
 
-def read_skill_detail(skill_id: str, extra_dirs: list[str] | None = None) -> dict[str, Any] | None:
-    items = scan_all_skills(extra_dirs or [])
-    target = next((s for s in items if s["id"] == skill_id), None)
+def read_skill_detail(
+    skill_id: str,
+    extra_dirs: list[str] | None = None,
+    skill_obj: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    target = (
+        skill_obj
+        if skill_obj is not None
+        else next((s for s in scan_all_skills(extra_dirs or []) if s["id"] == skill_id), None)
+    )
     if not target:
         return None
     if target["kind"] == "slash_command":

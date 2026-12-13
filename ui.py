@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-import os
-import sys
-from pathlib import Path
-from typing import Any
+import time
+from typing import Any, Callable
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
+    QCursor,
     QFont,
     QIcon,
-    QKeySequence,
     QPainter,
     QPainterPath,
     QPen,
@@ -23,15 +21,12 @@ from PySide6.QtWidgets import (
     QApplication,
     QDialog,
     QFrame,
-    QGraphicsDropShadowEffect,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMenu,
-    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QStackedWidget,
@@ -44,24 +39,68 @@ from scanner import build_catalog, read_skill_detail
 from store import LauncherStore
 from win_hook import (
     KeyboardHookBridge,
+    VK_BACK,
     VK_TAB,
     activate_hwnd,
     compute_overlay_rect,
     find_antigravity_hwnd,
+    is_foreground_hwnd,
     send_ctrl_v,
-    send_escape_and_backspace,
     send_unicode_text,
     send_vk,
 )
 
+_PIXMAP_CACHE: dict[tuple[str, str, int], QPixmap] = {}
+_ICON_CACHE: dict[tuple[str, str, int], QIcon] = {}
+_SKILL_NAME_FONT: QFont | None = None
 
-def make_vector_icon(kind: str, color: str = "#A1A1AA", size: int = 16) -> QIcon:
-    """Draw crisp monochrome icons via QPainter with zero font/emoji fallback."""
+_POPUP_MENU_QSS = """
+QMenu {
+    background-color: #1E1E22;
+    color: #F4F4F5;
+    border: 1px solid #3A3A42;
+    border-radius: 8px;
+    padding: 5px;
+    font-size: 12px;
+}
+QMenu::item {
+    padding: 6px 14px 6px 10px;
+    border-radius: 5px;
+}
+QMenu::item:selected {
+    background-color: #2E2E36;
+    color: #FFFFFF;
+}
+QMenu::separator {
+    height: 1px;
+    background: #2E2E34;
+    margin: 4px 6px;
+}
+"""
+
+
+def _get_skill_name_font() -> QFont:
+    global _SKILL_NAME_FONT
+    if _SKILL_NAME_FONT is None:
+        font = QFont("Consolas", 10)
+        font.setBold(True)
+        _SKILL_NAME_FONT = font
+    return _SKILL_NAME_FONT
+
+
+def get_vector_pixmap(kind: str, color: str = "#A1A1AA", size: int = 14) -> QPixmap:
+    """Render and cache crisp monochrome 2x vector pixmap."""
+    key = (kind, color, size)
+    cached = _PIXMAP_CACHE.get(key)
+    if cached is not None:
+        return cached
+
     pm = QPixmap(size * 2, size * 2)
     pm.fill(Qt.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing, True)
-    p.scale(2.0, 2.0)
+    scale = (size * 2) / 16.0
+    p.scale(scale, scale)
     pen = QPen(QColor(color), 1.35, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
     p.setPen(pen)
 
@@ -136,7 +175,19 @@ def make_vector_icon(kind: str, color: str = "#A1A1AA", size: int = 16) -> QIcon
         p.drawLine(5.5, 8.5, 10.5, 8.5)
 
     p.end()
-    return QIcon(pm)
+    pm.setDevicePixelRatio(2.0)
+    _PIXMAP_CACHE[key] = pm
+    return pm
+
+
+def make_vector_icon(kind: str, color: str = "#A1A1AA", size: int = 16) -> QIcon:
+    key = (kind, color, size)
+    cached = _ICON_CACHE.get(key)
+    if cached is not None:
+        return cached
+    icon = QIcon(get_vector_pixmap(kind, color, size))
+    _ICON_CACHE[key] = icon
+    return icon
 
 
 def make_tray_icon() -> QIcon:
@@ -162,121 +213,199 @@ def make_tray_icon() -> QIcon:
     return QIcon(pm)
 
 
+def _repolish(widget: QWidget) -> None:
+    st = widget.style()
+    st.unpolish(widget)
+    st.polish(widget)
+
+
 class CategoryRowWidget(QWidget):
     def __init__(self, cat: dict[str, Any], active: bool) -> None:
         super().__init__()
+        self.icon_name = cat.get("icon", "folder")
+        self._active = active
         layout = QHBoxLayout(self)
         layout.setContentsMargins(8, 5, 8, 5)
         layout.setSpacing(7)
 
-        icon_lbl = QLabel()
-        icon_color = "#F4F4F5" if active else "#8E8E93"
-        icon_lbl.setPixmap(make_vector_icon(cat.get("icon", "folder"), icon_color, 14).pixmap(14, 14))
-        icon_lbl.setFixedSize(16, 16)
+        self.icon_lbl = QLabel()
+        self.icon_lbl.setFixedSize(16, 16)
 
-        name_lbl = QLabel(cat["name"])
-        name_lbl.setStyleSheet(
-            f"color: {'#F4F4F5' if active else '#A1A1AA'}; font-size: 12.5px; "
-            f"font-weight: {'600' if active else '400'}; background: transparent;"
-        )
+        self.name_lbl = QLabel(cat["name"])
+        self.name_lbl.setObjectName("CatName")
 
-        cnt_lbl = QLabel(str(cat["count"]))
-        cnt_lbl.setStyleSheet(
-            f"color: {'#D4D4D8' if active else '#71717A'}; font-size: 11px; background: transparent;"
-        )
+        self.cnt_lbl = QLabel(str(cat["count"]))
+        self.cnt_lbl.setObjectName("CatCount")
 
-        layout.addWidget(icon_lbl)
-        layout.addWidget(name_lbl, 1)
-        layout.addWidget(cnt_lbl)
+        layout.addWidget(self.icon_lbl)
+        layout.addWidget(self.name_lbl, 1)
+        layout.addWidget(self.cnt_lbl)
+        self.set_active(active, force=True)
+
+    def set_active(self, active: bool, force: bool = False) -> None:
+        if not force and self._active == active:
+            return
+        self._active = active
+        self.icon_lbl.setPixmap(get_vector_pixmap(self.icon_name, "#F4F4F5" if active else "#8E8E93", 14))
+        self.name_lbl.setProperty("active", active)
+        self.cnt_lbl.setProperty("active", active)
+        if not force or active:
+            _repolish(self.name_lbl)
+            _repolish(self.cnt_lbl)
 
 
 class SkillRowWidget(QWidget):
-    action_clicked = Signal(str, str)  # (skill_id, action)
+    action_clicked = Signal(str, str, object)  # (skill_id, action, source_widget)
 
     def __init__(self, skill: dict[str, Any], selected: bool) -> None:
         super().__init__()
         self.skill_id = skill["id"]
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(9, 6, 8, 6)
-        layout.setSpacing(8)
+        self._is_disabled = bool(skill["isDisabled"])
+        self._selected = selected
+        self._actions_built = False
+        self.actions_wrap: QWidget | None = None
+        self.cat_btn: QPushButton | None = None
+        self.setCursor(Qt.PointingHandCursor)
 
-        icon_name = "terminal" if skill["kind"] == "slash_command" else {
-            "academic-writing": "pen",
-            "literature-research": "book",
-            "browser-debug": "globe",
-            "system-tools": "wrench",
-        }.get(skill["category"], "file")
+        self._layout = QHBoxLayout(self)
+        self._layout.setContentsMargins(9, 5, 8, 5)
+        self._layout.setSpacing(8)
+
+        icon_name = (
+            "terminal"
+            if skill["kind"] == "slash_command"
+            else {
+                "academic-writing": "pen",
+                "literature-research": "book",
+                "browser-debug": "globe",
+                "system-tools": "wrench",
+            }.get(skill["category"], "file")
+        )
 
         icon_lbl = QLabel()
-        icon_lbl.setPixmap(make_vector_icon(icon_name, "#A1A1AA", 14).pixmap(14, 14))
+        icon_lbl.setPixmap(get_vector_pixmap(icon_name, "#A1A1AA", 14))
         icon_lbl.setFixedSize(16, 16)
 
         name_lbl = QLabel(skill["name"])
-        name_font = QFont("Consolas", 10)
-        name_font.setBold(True)
-        name_lbl.setFont(name_font)
-        name_color = "#71717A" if skill["isDisabled"] else "#F4F4F5"
-        name_lbl.setStyleSheet(f"color: {name_color}; background: transparent;")
+        name_lbl.setObjectName("SkillName")
+        name_lbl.setFont(_get_skill_name_font())
+        name_lbl.setProperty("disabledSkill", self._is_disabled)
 
-        desc_lbl = QLabel(skill["shortDesc"])
-        desc_color = "#A1A1AA" if selected else "#71717A"
-        desc_lbl.setStyleSheet(f"color: {desc_color}; font-size: 12px; background: transparent;")
-        desc_lbl.setToolTip(skill["description"])
-        desc_lbl.setMinimumWidth(40)
+        self.desc_lbl = QLabel(skill["shortDesc"])
+        self.desc_lbl.setObjectName("SkillDesc")
+        self.desc_lbl.setToolTip(skill["description"])
+        self.desc_lbl.setMinimumWidth(40)
 
-        layout.addWidget(icon_lbl)
-        layout.addWidget(name_lbl)
-        layout.addWidget(desc_lbl, 1)
+        self._layout.addWidget(icon_lbl)
+        self._layout.addWidget(name_lbl)
+        self._layout.addWidget(self.desc_lbl, 1)
 
         fav_btn = QPushButton("★" if skill["isFavorite"] else "☆")
+        fav_btn.setObjectName("FavBtn")
+        fav_btn.setProperty("fav", bool(skill["isFavorite"]))
         fav_btn.setFixedSize(22, 22)
         fav_btn.setCursor(Qt.PointingHandCursor)
         fav_btn.setToolTip("设为/取消常用 (F)")
-        fav_color = "#FBBF24" if skill["isFavorite"] else "#71717A"
-        fav_btn.setStyleSheet(
-            f"QPushButton {{ border: none; border-radius: 4px; color: {fav_color}; "
-            f"background: transparent; font-size: 13px; padding: 0; }}"
-            f"QPushButton:hover {{ background: #34343A; color: #F4F4F5; }}"
-        )
-        fav_btn.clicked.connect(lambda: self.action_clicked.emit(self.skill_id, "fav"))
-        layout.addWidget(fav_btn)
+        fav_btn.clicked.connect(lambda: self.action_clicked.emit(self.skill_id, "fav", fav_btn))
+        self._layout.addWidget(fav_btn)
 
+        self.set_selected(selected, force=True)
+
+    def _ensure_actions(self) -> None:
+        if self._actions_built:
+            return
+        self._actions_built = True
+        self.actions_wrap = QWidget()
+        actions_layout = QHBoxLayout(self.actions_wrap)
+        actions_layout.setContentsMargins(0, 0, 0, 0)
+        actions_layout.setSpacing(4)
+
+        for label, act, tip in [
+            ("分类", "cat", "更改分类"),
+            ("预览", "preview", "预览文档 (Space)"),
+            ("恢复" if self._is_disabled else "停用", "disable", "启用/停用此 Skill"),
+        ]:
+            btn = QPushButton(label)
+            btn.setObjectName("RowActionBtn")
+            btn.setFixedHeight(20)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setToolTip(tip)
+            btn.clicked.connect(lambda _=False, a=act, b=btn: self.action_clicked.emit(self.skill_id, a, b))
+            actions_layout.addWidget(btn)
+            if act == "cat":
+                self.cat_btn = btn
+
+        self._layout.addWidget(self.actions_wrap)
+
+    def set_selected(self, selected: bool, force: bool = False) -> None:
+        if not force and self._selected == selected:
+            return
+        self._selected = selected
         if selected:
-            for label, act, tip in [
-                ("分类", "cat", "更改分类"),
-                ("预览", "preview", "预览文档 (Space)"),
-                ("恢复" if skill["isDisabled"] else "停用", "disable", "启用/停用此 Skill"),
-            ]:
-                btn = QPushButton(label)
-                btn.setFixedHeight(20)
-                btn.setCursor(Qt.PointingHandCursor)
-                btn.setToolTip(tip)
-                btn.setStyleSheet(
-                    "QPushButton { border: 1px solid #3A3A42; border-radius: 4px; "
-                    "color: #D4D4D8; background: #232328; font-size: 10.5px; padding: 0 5px; }"
-                    "QPushButton:hover { background: #34343D; color: #FFFFFF; }"
-                )
-                btn.clicked.connect(lambda _=False, a=act: self.action_clicked.emit(self.skill_id, a))
-                layout.addWidget(btn)
+            self._ensure_actions()
+        if self.actions_wrap is not None:
+            self.actions_wrap.setVisible(selected)
+        self.desc_lbl.setProperty("selectedRow", selected)
+        if not force or selected:
+            _repolish(self.desc_lbl)
 
 
-class ExtraDirsDialog(QDialog):
-    def __init__(self, parent: QWidget, current_dirs: list[str]) -> None:
+class _TopmostDialog(QDialog):
+    """Dark dialog guaranteed to stay above the topmost command palette."""
+
+    def __init__(self, parent: QWidget, title: str) -> None:
         super().__init__(parent)
-        self.setWindowTitle("配置额外工作区扫描目录")
-        self.resize(440, 230)
+        self.setWindowTitle(title)
+        self.setWindowFlags(Qt.Dialog | Qt.WindowStaysOnTopHint)
         self.setStyleSheet(
             "QDialog { background: #18181B; color: #F4F4F5; }"
             "QLabel { color: #A1A1AA; font-size: 12px; }"
-            "QPlainTextEdit { background: #121214; color: #F4F4F5; border: 1px solid #2E2E32; "
-            "border-radius: 6px; padding: 6px; font-family: Consolas; font-size: 11.5px; }"
+            "QLineEdit, QPlainTextEdit { background: #121214; color: #F4F4F5; border: 1px solid #34343A; "
+            "border-radius: 6px; padding: 6px; font-size: 12.5px; }"
             "QPushButton { height: 28px; padding: 0 12px; border-radius: 6px; border: 1px solid #34343A; "
             "background: #25252A; color: #F4F4F5; }"
             "QPushButton:hover { background: #32323A; }"
         )
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.raise_()
+        self.activateWindow()
+
+
+class NewCategoryDialog(_TopmostDialog):
+    def __init__(self, parent: QWidget, title: str = "新建分类") -> None:
+        super().__init__(parent, title)
+        self.resize(320, 120)
+        v = QVBoxLayout(self)
+        v.addWidget(QLabel("请输入分类名称（最多 24 个字符）："))
+        self.edit = QLineEdit()
+        self.edit.setMaxLength(24)
+        self.edit.setPlaceholderText("例如：论文润色、常用开发")
+        v.addWidget(self.edit)
+        row = QHBoxLayout()
+        row.addStretch()
+        cancel_btn = QPushButton("取消")
+        ok_btn = QPushButton("确定")
+        ok_btn.setDefault(True)
+        cancel_btn.clicked.connect(self.reject)
+        ok_btn.clicked.connect(self.accept)
+        row.addWidget(cancel_btn)
+        row.addWidget(ok_btn)
+        v.addLayout(row)
+
+    def category_name(self) -> str:
+        return self.edit.text().strip()
+
+
+class ExtraDirsDialog(_TopmostDialog):
+    def __init__(self, parent: QWidget, current_dirs: list[str]) -> None:
+        super().__init__(parent, "配置额外工作区扫描目录")
+        self.resize(440, 230)
         v = QVBoxLayout(self)
         v.addWidget(QLabel("每行填写一个项目/工作区路径（将扫描其 .agents/skills 与 skills 目录）："))
         self.editor = QPlainTextEdit("\n".join(current_dirs))
+        self.editor.setFont(QFont("Consolas", 10))
         v.addWidget(self.editor, 1)
         row = QHBoxLayout()
         row.addStretch()
@@ -299,25 +428,38 @@ class SkillPaletteWindow(QWidget):
         super().__init__()
         self.store = store
         self.hook_bridge = hook_bridge
+        self._raw_skills: list[dict[str, Any]] | None = None
         self.catalog: dict[str, Any] = {}
         self.active_category = "favorites"
+        self._catalog_dirty = True
         self.target_hwnd = 0
         self._suppress_deactivate = False
         self._drag_offset: QPoint | None = None
         self._saved_clipboard: str | None = None
+        self._shown_at: float = 0.0
+        self._insert_gen: int = 0
+        self._last_hover_pos: QPoint | None = None
 
-        self.setWindowFlags(
-            Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
-        )
+        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.resize(700, 440)
 
         self._build_ui()
         self._build_tray()
-        self.refresh_catalog(toast=False)
+        self.refresh_catalog(toast=False, rescan=True)
 
         if self.hook_bridge is not None:
             self.hook_bridge.triggered.connect(self._on_hook_triggered)
+
+    def paintEvent(self, event) -> None:
+        """Lightweight 3-layer rounded shadow replacing slow QGraphicsDropShadowEffect."""
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setPen(Qt.NoPen)
+        r = self.rect()
+        for inset, y_off, alpha in ((5, 3, 24), (7, 2, 42), (9, 1, 68)):
+            p.setBrush(QColor(0, 0, 0, alpha))
+            p.drawRoundedRect(r.adjusted(inset, inset + y_off, -inset, -inset + y_off), 14, 14)
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -347,6 +489,66 @@ class SkillPaletteWindow(QWidget):
             QListWidget::item:hover:!selected {
                 background-color: #212126;
             }
+            QLabel#CatName {
+                color: #A1A1AA;
+                font-size: 12.5px;
+                font-weight: 400;
+                background: transparent;
+            }
+            QLabel#CatName[active="true"] {
+                color: #F4F4F5;
+                font-weight: 600;
+            }
+            QLabel#CatCount {
+                color: #71717A;
+                font-size: 11px;
+                background: transparent;
+            }
+            QLabel#CatCount[active="true"] {
+                color: #D4D4D8;
+            }
+            QLabel#SkillName {
+                color: #F4F4F5;
+                background: transparent;
+            }
+            QLabel#SkillName[disabledSkill="true"] {
+                color: #71717A;
+            }
+            QLabel#SkillDesc {
+                color: #71717A;
+                font-size: 12px;
+                background: transparent;
+            }
+            QLabel#SkillDesc[selectedRow="true"] {
+                color: #A1A1AA;
+            }
+            QPushButton#FavBtn {
+                border: none;
+                border-radius: 4px;
+                color: #71717A;
+                background: transparent;
+                font-size: 13px;
+                padding: 0;
+            }
+            QPushButton#FavBtn[fav="true"] {
+                color: #FBBF24;
+            }
+            QPushButton#FavBtn:hover {
+                background: #34343A;
+                color: #F4F4F5;
+            }
+            QPushButton#RowActionBtn {
+                border: 1px solid #3A3A42;
+                border-radius: 4px;
+                color: #D4D4D8;
+                background: #232328;
+                font-size: 10.5px;
+                padding: 0 5px;
+            }
+            QPushButton#RowActionBtn:hover {
+                background: #34343D;
+                color: #FFFFFF;
+            }
             QScrollBar:vertical {
                 width: 6px;
                 background: transparent;
@@ -361,11 +563,6 @@ class SkillPaletteWindow(QWidget):
             }
             """
         )
-        shadow = QGraphicsDropShadowEffect(self.card)
-        shadow.setBlurRadius(24)
-        shadow.setOffset(0, 8)
-        shadow.setColor(QColor(0, 0, 0, 165))
-        self.card.setGraphicsEffect(shadow)
         outer.addWidget(self.card)
 
         root = QVBoxLayout(self.card)
@@ -376,7 +573,10 @@ class SkillPaletteWindow(QWidget):
         self.topbar = QFrame()
         self.topbar.setObjectName("TopBar")
         self.topbar.setFixedHeight(44)
-        self.topbar.setStyleSheet("#TopBar { border-bottom: 1px solid #2A2A2E; background: #1D1D21; border-top-left-radius: 12px; border-top-right-radius: 12px; }")
+        self.topbar.setStyleSheet(
+            "#TopBar { border-bottom: 1px solid #2A2A2E; background: #1D1D21; "
+            "border-top-left-radius: 12px; border-top-right-radius: 12px; }"
+        )
         top_layout = QHBoxLayout(self.topbar)
         top_layout.setContentsMargins(12, 6, 12, 6)
         top_layout.setSpacing(8)
@@ -408,7 +608,7 @@ class SkillPaletteWindow(QWidget):
             "color: #D4D4D8; font-size: 12px; padding: 0 9px; }"
             "QPushButton:hover { background: #2B2B30; color: #FFFFFF; }"
         )
-        self.refresh_btn.clicked.connect(lambda: self.refresh_catalog(toast=True))
+        self.refresh_btn.clicked.connect(lambda: self.refresh_catalog(toast=True, rescan=True))
 
         self.toggle_btn = QPushButton()
         self.toggle_btn.setCheckable(True)
@@ -454,7 +654,8 @@ class SkillPaletteWindow(QWidget):
 
         self.cat_list = QListWidget()
         self.cat_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.cat_list.currentRowChanged.connect(self._on_category_row_changed)
+        self.cat_list.setUniformItemSizes(True)
+        self.cat_list.currentItemChanged.connect(self._on_category_item_changed)
         self.cat_list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.cat_list.customContextMenuRequested.connect(self._on_category_context_menu)
         side_v.addWidget(self.cat_list, 1)
@@ -487,9 +688,18 @@ class SkillPaletteWindow(QWidget):
         list_v.setContentsMargins(6, 6, 6, 6)
         self.skill_list = QListWidget()
         self.skill_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.skill_list.currentRowChanged.connect(self._on_skill_row_changed)
-        self.skill_list.itemDoubleClicked.connect(lambda _item: self._insert_selected(shift=False))
-        list_v.addWidget(self.skill_list)
+        self.skill_list.setUniformItemSizes(True)
+        self.skill_list.setMouseTracking(True)
+        self.skill_list.viewport().setCursor(Qt.PointingHandCursor)
+        self.skill_list.currentItemChanged.connect(self._on_skill_item_changed)
+        self.skill_list.itemEntered.connect(self._on_skill_item_entered)
+        self.skill_list.itemClicked.connect(self._on_skill_item_clicked)
+        self.empty_lbl = QLabel("当前分类下没有匹配的 Skill（可按 Tab 切换分类或点击刷新）")
+        self.empty_lbl.setAlignment(Qt.AlignCenter)
+        self.empty_lbl.setStyleSheet("color: #71717A; font-size: 12px; padding: 24px;")
+        self.empty_lbl.hide()
+        list_v.addWidget(self.skill_list, 1)
+        list_v.addWidget(self.empty_lbl, 1)
         self.right_stack.addWidget(list_wrap)
 
         preview_wrap = QWidget()
@@ -498,12 +708,15 @@ class SkillPaletteWindow(QWidget):
         prev_v.setSpacing(6)
         prev_head = QHBoxLayout()
         self.preview_title_lbl = QLabel("")
-        self.preview_title_lbl.setStyleSheet("color: #F4F4F5; font-family: Consolas; font-weight: bold; font-size: 13px;")
+        self.preview_title_lbl.setStyleSheet(
+            "color: #F4F4F5; font-family: Consolas; font-weight: bold; font-size: 13px;"
+        )
         back_btn = QPushButton("← 返回列表 (Esc)")
         back_btn.setFixedHeight(24)
         back_btn.setCursor(Qt.PointingHandCursor)
         back_btn.setStyleSheet(
-            "QPushButton { background: #232328; border: 1px solid #34343A; border-radius: 5px; color: #D4D4D8; font-size: 11.5px; padding: 0 8px; }"
+            "QPushButton { background: #232328; border: 1px solid #34343A; border-radius: 5px; "
+            "color: #D4D4D8; font-size: 11.5px; padding: 0 8px; }"
             "QPushButton:hover { background: #2E2E35; color: #FFFFFF; }"
         )
         back_btn.clicked.connect(self._close_preview)
@@ -550,11 +763,14 @@ class SkillPaletteWindow(QWidget):
         footer.setObjectName("FooterBar")
         footer.setFixedHeight(30)
         footer.setStyleSheet(
-            "#FooterBar { border-top: 1px solid #2A2A2E; background: #1D1D21; border-bottom-left-radius: 12px; border-bottom-right-radius: 12px; }"
+            "#FooterBar { border-top: 1px solid #2A2A2E; background: #1D1D21; "
+            "border-bottom-left-radius: 12px; border-bottom-right-radius: 12px; }"
         )
         foot_l = QHBoxLayout(footer)
         foot_l.setContentsMargins(12, 0, 12, 0)
-        hints = QLabel("↑↓ 选择   Tab 切分类   Enter 插入 /skill   Shift+Enter 插入引导   Space 预览   F 常用   R 刷新")
+        hints = QLabel(
+            "↑↓/悬停选择   单击/Enter 插入   Tab 切分类   空搜索 Backspace 关闭   Space 预览   F 常用   R 刷新"
+        )
         hints.setStyleSheet("color: #71717A; font-size: 11px;")
         self.status_lbl = QLabel("")
         self.status_lbl.setStyleSheet("color: #A1A1AA; font-size: 11px;")
@@ -566,6 +782,7 @@ class SkillPaletteWindow(QWidget):
         self.tray = QSystemTrayIcon(make_tray_icon(), self)
         self.tray.setToolTip("Antigravity Skill 目录（在 Antigravity 内双击 // 呼出）")
         menu = QMenu()
+        menu.setStyleSheet(_POPUP_MENU_QSS)
         act_open = menu.addAction("打开 Skill 面板")
         act_open.triggered.connect(lambda: self.show_above_antigravity(clear_slash=False))
 
@@ -575,7 +792,7 @@ class SkillPaletteWindow(QWidget):
         menu.addAction(self.tray_enable_action)
 
         act_refresh = menu.addAction("刷新 Skill 列表")
-        act_refresh.triggered.connect(lambda: self.refresh_catalog(toast=True))
+        act_refresh.triggered.connect(lambda: self.refresh_catalog(toast=True, rescan=True))
         menu.addSeparator()
         act_quit = menu.addAction("退出")
         act_quit.triggered.connect(QApplication.instance().quit)
@@ -601,33 +818,55 @@ class SkillPaletteWindow(QWidget):
             self.show_above_antigravity(hwnd=hwnd, clear_slash=False)
 
     def _finish_double_slash_open(self, hwnd: int) -> None:
-        send_escape_and_backspace()
-        QTimer.singleShot(25, lambda: self.show_above_antigravity(hwnd=hwnd, clear_slash=False))
+        # Never send VK_ESCAPE here: when Chinese IME turned the first '/' into '、',
+        # no native popup is open so Escape blurs Antigravity's Message input.
+        # Single Backspace deletes both '、' and '/' (closing the popup) while keeping DOM focus.
+        send_vk(VK_BACK)
+        QTimer.singleShot(35, lambda: self.show_above_antigravity(hwnd=hwnd, clear_slash=False))
 
     def show_above_antigravity(self, hwnd: int = 0, clear_slash: bool = False) -> None:
         if not hwnd:
             hwnd = find_antigravity_hwnd()
         self.target_hwnd = hwnd
+        self._insert_gen += 1
+        self._shown_at = time.monotonic()
+        self._last_hover_pos = QCursor.pos()
         rect = compute_overlay_rect(hwnd, panel_w=700, panel_h=440)
-        self.setGeometry(rect)
-        self.refresh_catalog(toast=False)
-        self._close_preview()
+        if self.geometry() != rect:
+            self.setGeometry(rect)
+        had_text = bool(self.search_input.text())
+        self.search_input.blockSignals(True)
         self.search_input.clear()
+        self.search_input.blockSignals(False)
+        self._close_preview()
+        if self._catalog_dirty:
+            self.refresh_catalog(toast=False, rescan=False)
+        elif had_text:
+            self._apply_search_filter(keep_row=0)
+            self.skill_list.scrollToTop()
         self.show()
         self.raise_()
         self.activateWindow()
         self.search_input.setFocus(Qt.ActiveWindowFocusReason)
 
-    def hide_palette(self) -> None:
+    def hide_palette(self, restore_target: bool = False) -> None:
         self._close_preview()
+        if restore_target and self.target_hwnd:
+            activate_hwnd(self.target_hwnd)
         self.hide()
 
-    def refresh_catalog(self, toast: bool = True) -> None:
+    def _can_backspace_close(self) -> bool:
+        return (not self.search_input.text()) and ((time.monotonic() - self._shown_at) >= 0.15)
+
+    def refresh_catalog(self, toast: bool = True, rescan: bool = True, keep_row: int = 0) -> None:
         state = self.store.get_state()
-        self.catalog = build_catalog(state)
+        raw = None if (rescan or self._raw_skills is None) else self._raw_skills
+        self.catalog = build_catalog(state, raw_items=raw)
+        self._raw_skills = self.catalog.get("rawItems")
         self._sync_toggle_ui(self.catalog["enabled"])
         self._render_categories()
-        self._render_skills()
+        self._render_skills(keep_row=keep_row)
+        self._catalog_dirty = False
         if toast:
             self.status_lbl.setText(f"已刷新 · 共 {self.catalog['stats']['active']} 项")
         else:
@@ -663,7 +902,7 @@ class SkillPaletteWindow(QWidget):
 
     def _set_master_enabled(self, enabled: bool) -> None:
         self.store.set_enabled(enabled)
-        self.refresh_catalog(toast=False)
+        self.refresh_catalog(toast=False, rescan=False)
         self.status_lbl.setText("已开启双击 // 呼出" if enabled else "已关闭双击 // 呼出")
 
     def _render_categories(self) -> None:
@@ -671,23 +910,26 @@ class SkillPaletteWindow(QWidget):
         if not any(c["id"] == self.active_category for c in cats):
             self.active_category = "all"
 
+        self.cat_list.setUpdatesEnabled(False)
         self.cat_list.blockSignals(True)
-        self.cat_list.clear()
-        selected_row = 0
-        for idx, cat in enumerate(cats):
-            item = QListWidgetItem()
-            item.setData(Qt.UserRole, cat)
-            item.setSizeHint(QSize(176, 30))
-            is_active = cat["id"] == self.active_category
-            if is_active:
-                selected_row = idx
-            self.cat_list.addItem(item)
-            self.cat_list.setItemWidget(item, CategoryRowWidget(cat, is_active))
-        self.cat_list.setCurrentRow(selected_row)
-        self.cat_list.blockSignals(False)
+        try:
+            self.cat_list.clear()
+            selected_row = 0
+            for idx, cat in enumerate(cats):
+                item = QListWidgetItem()
+                item.setData(Qt.UserRole, cat)
+                item.setSizeHint(QSize(176, 30))
+                is_active = cat["id"] == self.active_category
+                if is_active:
+                    selected_row = idx
+                self.cat_list.addItem(item)
+                self.cat_list.setItemWidget(item, CategoryRowWidget(cat, is_active))
+            self.cat_list.setCurrentRow(selected_row)
+        finally:
+            self.cat_list.blockSignals(False)
+            self.cat_list.setUpdatesEnabled(True)
 
-    def _filtered_skills(self) -> list[dict[str, Any]]:
-        q = self.search_input.text().strip().lower()
+    def _category_skills(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for s in self.catalog.get("skills", []):
             if self.active_category == "disabled":
@@ -702,99 +944,164 @@ class SkillPaletteWindow(QWidget):
                 elif self.active_category != "all":
                     if s["category"] != self.active_category:
                         continue
-            if q:
-                hay = f"{s['name']} {s['shortDesc']} {s['description']} {s.get('pluginName', '')}".lower()
-                if q not in hay:
-                    continue
             out.append(s)
         return out
 
     def _render_skills(self, keep_row: int = 0) -> None:
-        skills = self._filtered_skills()
+        skills = self._category_skills()
+        self.skill_list.setUpdatesEnabled(False)
         self.skill_list.blockSignals(True)
-        self.skill_list.clear()
+        try:
+            self.skill_list.clear()
+            for skill in skills:
+                item = QListWidgetItem()
+                item.setData(Qt.UserRole, skill)
+                item.setSizeHint(QSize(440, 34))
+                self.skill_list.addItem(item)
+                w = SkillRowWidget(skill, False)
+                w.action_clicked.connect(self._on_row_action)
+                self.skill_list.setItemWidget(item, w)
+        finally:
+            self.skill_list.blockSignals(False)
+            self.skill_list.setUpdatesEnabled(True)
+        self._apply_search_filter(keep_row=keep_row)
 
-        if not skills:
-            empty_item = QListWidgetItem("当前分类下没有匹配的 Skill（可按 Tab 切换分类或点击刷新）")
-            empty_item.setFlags(Qt.NoItemFlags)
-            empty_item.setForeground(QColor("#71717A"))
-            self.skill_list.addItem(empty_item)
+    def _apply_search_filter(self, keep_row: int = 0) -> None:
+        q = self.search_input.text().strip().lower()
+        cnt = self.skill_list.count()
+        visible_indices: list[int] = []
+        self.skill_list.setUpdatesEnabled(False)
+        try:
+            for i in range(cnt):
+                item = self.skill_list.item(i)
+                skill = item.data(Qt.UserRole)
+                matched = bool(skill) and ((not q) or (q in skill.get("searchBlob", "")))
+                item.setHidden(not matched)
+                if matched:
+                    visible_indices.append(i)
+        finally:
+            self.skill_list.setUpdatesEnabled(True)
+
+        has_visible = bool(visible_indices)
+        self.skill_list.setVisible(has_visible)
+        self.empty_lbl.setVisible(not has_visible)
+        if not has_visible:
+            self.skill_list.blockSignals(True)
+            self.skill_list.setCurrentItem(None)
             self.skill_list.blockSignals(False)
             return
 
-        target_row = max(0, min(keep_row, len(skills) - 1))
-        for idx, skill in enumerate(skills):
-            item = QListWidgetItem()
-            item.setData(Qt.UserRole, skill)
-            item.setSizeHint(QSize(440, 34))
-            self.skill_list.addItem(item)
-            w = SkillRowWidget(skill, idx == target_row)
-            w.action_clicked.connect(self._on_row_action)
-            self.skill_list.setItemWidget(item, w)
+        target_row = visible_indices[max(0, min(keep_row, len(visible_indices) - 1))]
+        prev_row = self.skill_list.currentRow()
+        if prev_row == target_row:
+            item = self.skill_list.item(target_row)
+            w = self.skill_list.itemWidget(item) if item else None
+            if isinstance(w, SkillRowWidget):
+                w.set_selected(True)
+        else:
+            self.skill_list.setCurrentRow(target_row)
 
-        self.skill_list.setCurrentRow(target_row)
-        self.skill_list.blockSignals(False)
-
-    def _on_category_row_changed(self, row: int) -> None:
-        if row < 0:
+    def _on_category_item_changed(
+        self,
+        current: QListWidgetItem | None,
+        previous: QListWidgetItem | None,
+    ) -> None:
+        if previous is not None:
+            pw = self.cat_list.itemWidget(previous)
+            if isinstance(pw, CategoryRowWidget):
+                pw.set_active(False)
+        if current is None:
             return
-        item = self.cat_list.item(row)
-        if not item:
+        cw = self.cat_list.itemWidget(current)
+        if isinstance(cw, CategoryRowWidget):
+            cw.set_active(True)
+        cat = current.data(Qt.UserRole)
+        if not cat:
             return
-        cat = item.data(Qt.UserRole)
         self.active_category = cat["id"]
         self._close_preview()
-        self._render_categories()
         self._render_skills(keep_row=0)
 
-    def _on_skill_row_changed(self, row: int) -> None:
-        if row < 0:
+    def _on_skill_item_changed(
+        self,
+        current: QListWidgetItem | None,
+        previous: QListWidgetItem | None,
+    ) -> None:
+        if previous is not None:
+            pw = self.skill_list.itemWidget(previous)
+            if isinstance(pw, SkillRowWidget):
+                pw.set_selected(False)
+        if current is not None:
+            cw = self.skill_list.itemWidget(current)
+            if isinstance(cw, SkillRowWidget):
+                cw.set_selected(True)
+
+    def _on_skill_item_entered(self, item: QListWidgetItem) -> None:
+        if item is None or item.isHidden() or not (item.flags() & Qt.ItemIsEnabled):
             return
-        skills = self._filtered_skills()
-        if not skills:
+        cur_pos = QCursor.pos()
+        if self._last_hover_pos is not None and cur_pos == self._last_hover_pos:
             return
-        for idx in range(self.skill_list.count()):
-            item = self.skill_list.item(idx)
-            skill = item.data(Qt.UserRole)
-            if not skill:
-                continue
-            w = SkillRowWidget(skill, idx == row)
-            w.action_clicked.connect(self._on_row_action)
-            self.skill_list.setItemWidget(item, w)
+        self._last_hover_pos = cur_pos
+        self.skill_list.setCurrentItem(item)
+
+    def _on_skill_item_clicked(self, item: QListWidgetItem) -> None:
+        if item is None or item.isHidden() or not (item.flags() & Qt.ItemIsEnabled):
+            return
+        skill = item.data(Qt.UserRole)
+        if skill:
+            shift = bool(QApplication.keyboardModifiers() & Qt.ShiftModifier)
+            self._insert_selected(shift=shift, skill_override=skill)
 
     def _on_search_changed(self) -> None:
         self._close_preview()
-        self._render_skills(keep_row=0)
+        self._apply_search_filter(keep_row=0)
+
+    def _move_selection(self, delta: int) -> None:
+        cnt = self.skill_list.count()
+        if cnt <= 0:
+            return
+        self._last_hover_pos = QCursor.pos()
+        cur = self.skill_list.currentRow()
+        if cur < 0:
+            cur = 0 if delta < 0 else -1
+        for step in range(1, cnt + 1):
+            idx = (cur + delta * step) % cnt
+            item = self.skill_list.item(idx)
+            if item is not None and not item.isHidden() and bool(item.flags() & Qt.ItemIsEnabled):
+                self.skill_list.setCurrentRow(idx)
+                return
 
     def _current_skill(self) -> dict[str, Any] | None:
-        row = self.skill_list.currentRow()
-        if row < 0:
-            return None
-        item = self.skill_list.item(row)
+        item = self.skill_list.currentItem()
         return item.data(Qt.UserRole) if item else None
 
-    def _on_row_action(self, skill_id: str, action: str) -> None:
+    def _on_row_action(self, skill_id: str, action: str, source_widget: Any = None) -> None:
         if action == "fav":
             self.store.toggle_favorite(skill_id)
             cur = self.skill_list.currentRow()
-            self.refresh_catalog(toast=False)
-            self._render_skills(keep_row=max(0, cur))
+            self.refresh_catalog(toast=False, rescan=False, keep_row=max(0, cur))
         elif action == "disable":
             self.store.toggle_skill_disabled(skill_id)
-            self.refresh_catalog(toast=False)
+            self.refresh_catalog(toast=False, rescan=False)
         elif action == "preview":
             self._open_preview(skill_id)
         elif action == "cat":
-            self._assign_category(skill_id)
+            self._assign_category(skill_id, anchor=source_widget)
 
-    def _insert_selected(self, shift: bool = False) -> None:
-        skill = self._current_skill()
+    def _insert_selected(self, shift: bool = False, skill_override: dict[str, Any] | None = None) -> None:
+        skill = skill_override or self._current_skill()
         if not skill:
             return
-        self.store.record_use(skill["id"])
-
+        skill_id = skill["id"]
         hwnd = self.target_hwnd or find_antigravity_hwnd()
-        self.hide_palette()
+        self._insert_gen += 1
+        gen = self._insert_gen
+
+        if hwnd:
+            activate_hwnd(hwnd)
+        self.hide_palette(restore_target=False)
+        QTimer.singleShot(600, lambda sid=skill_id: self._record_use_deferred(sid))
 
         if shift and skill["kind"] != "slash_command":
             text = f"请使用技能 `{skill['name']}`（参考 {skill['filePath']}）来协助处理当前任务："
@@ -804,7 +1111,7 @@ class SkillPaletteWindow(QWidget):
             cb = QApplication.clipboard()
             self._saved_clipboard = cb.text()
             cb.setText(text)
-            QTimer.singleShot(35, lambda: self._paste_prompt_to(hwnd))
+            self._wait_foreground_then(hwnd, gen, self._fire_paste_and_restore, settle_ms=70)
             return
 
         if not hwnd:
@@ -812,33 +1119,92 @@ class SkillPaletteWindow(QWidget):
             return
 
         skill_name = skill["name"]
-        QTimer.singleShot(35, lambda: self._trigger_native_blue_pill(hwnd, skill_name))
+        self._wait_foreground_then(
+            hwnd,
+            gen,
+            lambda: self._send_pill_sequence(hwnd, gen, skill_name),
+            settle_ms=75,
+        )
 
-    def _trigger_native_blue_pill(self, hwnd: int, skill_name: str) -> None:
-        activate_hwnd(hwnd)
-        QTimer.singleShot(45, lambda: self._send_slash_prefix(skill_name))
+    def _record_use_deferred(self, skill_id: str) -> None:
+        self.store.record_use(skill_id)
+        skills = self.catalog.get("skills", [])
+        if not skills:
+            self._catalog_dirty = True
+            return
+        fav_order = {sid: idx for idx, sid in enumerate(self.store.get_state().get("favorites", []))}
+        before_ids = [s["id"] for s in skills]
+        for s in skills:
+            if s["id"] == skill_id:
+                s["useCount"] = int(s.get("useCount", 0)) + 1
+                break
+        after_ids = [
+            s["id"]
+            for s in sorted(
+                skills,
+                key=lambda s: (
+                    0 if s["isFavorite"] else 1,
+                    fav_order.get(s["id"], 999999) if s["isFavorite"] else 0,
+                    -int(s.get("useCount", 0)),
+                    s["name"].lower(),
+                ),
+            )
+        ]
+        if after_ids != before_ids:
+            self._catalog_dirty = True
 
-    def _send_slash_prefix(self, skill_name: str) -> None:
-        send_unicode_text("/")
-        QTimer.singleShot(65, lambda: self._send_skill_name_for_pill(skill_name))
+    def _wait_foreground_then(
+        self,
+        hwnd: int,
+        gen: int,
+        callback: Callable[[], None],
+        settle_ms: int = 75,
+        retries: int = 12,
+    ) -> None:
+        if gen != self._insert_gen:
+            return
+        if is_foreground_hwnd(hwnd):
+            QTimer.singleShot(
+                settle_ms,
+                lambda: callback() if (gen == self._insert_gen and is_foreground_hwnd(hwnd)) else None,
+            )
+            return
+        if retries > 0:
+            activate_hwnd(hwnd)
+            QTimer.singleShot(
+                20,
+                lambda: self._wait_foreground_then(
+                    hwnd, gen, callback, settle_ms=settle_ms, retries=retries - 1
+                ),
+            )
 
-    def _send_skill_name_for_pill(self, skill_name: str) -> None:
-        send_unicode_text(skill_name)
-        QTimer.singleShot(165, lambda: send_vk(VK_TAB))
+    def _send_pill_sequence(self, hwnd: int, gen: int, skill_name: str) -> None:
+        if gen != self._insert_gen or not is_foreground_hwnd(hwnd):
+            return
+        # Send '/' + skill_name atomically in a single SendInput call so Antigravity
+        # creates one full-length mention match instead of resizing a length-1 '/' range.
+        send_unicode_text(f"/{skill_name}")
+        QTimer.singleShot(360, lambda: self._confirm_native_blue_pill(hwnd, gen))
 
-    def _paste_prompt_to(self, hwnd: int) -> None:
-        activate_hwnd(hwnd)
-        QTimer.singleShot(35, self._fire_paste_and_restore)
+    def _confirm_native_blue_pill(self, hwnd: int, gen: int) -> None:
+        if gen != self._insert_gen or not is_foreground_hwnd(hwnd):
+            return
+        send_vk(VK_TAB)
 
     def _fire_paste_and_restore(self) -> None:
         send_ctrl_v()
         prev = self._saved_clipboard
         self._saved_clipboard = None
         if prev is not None:
-            QTimer.singleShot(200, lambda: QApplication.clipboard().setText(prev))
+            QTimer.singleShot(180, lambda: QApplication.clipboard().setText(prev))
 
     def _open_preview(self, skill_id: str) -> None:
-        detail = read_skill_detail(skill_id, self.store.get_state().get("extraDirs", []))
+        skill_obj = next((s for s in self.catalog.get("skills", []) if s["id"] == skill_id), None)
+        detail = read_skill_detail(
+            skill_id,
+            self.store.get_state().get("extraDirs", []),
+            skill_obj=skill_obj,
+        )
         if not detail:
             return
         self.preview_title_lbl.setText(f"{detail['name']}  ({detail['filePath'] or '内置命令'})")
@@ -849,39 +1215,92 @@ class SkillPaletteWindow(QWidget):
         if self.right_stack.currentIndex() != 0:
             self.right_stack.setCurrentIndex(0)
 
+    def _restore_palette_focus(self) -> None:
+        if self.isVisible():
+            self.raise_()
+            self.activateWindow()
+            self.search_input.setFocus(Qt.ActiveWindowFocusReason)
+
     def _create_category(self) -> None:
         self._suppress_deactivate = True
         try:
-            name, ok = QInputDialog.getText(self, "新建分类", "请输入分类名称：")
+            dlg = NewCategoryDialog(self)
+            accepted = dlg.exec() == QDialog.Accepted
+            name = dlg.category_name()
         finally:
             self._suppress_deactivate = False
-        if ok and name.strip():
-            cat_id = self.store.create_category(name.strip())
+            self._restore_palette_focus()
+        if accepted and name:
+            cat_id = self.store.create_category(name)
             self.active_category = cat_id
-            self.refresh_catalog(toast=False)
-            self.status_lbl.setText(f"已新建分类「{name.strip()}」")
+            self.refresh_catalog(toast=False, rescan=False)
+            self.status_lbl.setText(f"已新建分类「{name}」")
 
-    def _assign_category(self, skill_id: str) -> None:
+    def _build_assign_category_menu(self, skill_id: str) -> QMenu:
+        skill_obj = next((s for s in self.catalog.get("skills", []) if s["id"] == skill_id), None)
+        current_cat = skill_obj["category"] if skill_obj else ""
         cats = [
             c
             for c in self.catalog.get("categories", [])
             if c["id"] not in ("all", "favorites", "disabled")
         ]
-        labels = ["恢复自动分类"] + [c["name"] for c in cats]
+
+        menu = QMenu(self)
+        menu.setWindowFlags(menu.windowFlags() | Qt.WindowStaysOnTopHint)
+        menu.setStyleSheet(_POPUP_MENU_QSS)
+
+        cat_actions: dict[QAction, str] = {}
+        for cat in cats:
+            prefix = "✓ " if cat["id"] == current_cat else "   "
+            act = menu.addAction(f"{prefix}{cat['name']}")
+            cat_actions[act] = cat["id"]
+
+        menu.addSeparator()
+        act_auto = menu.addAction("恢复自动分类")
+        act_new = menu.addAction("+ 新建分类并移入...")
+        menu._cat_actions = cat_actions  # type: ignore[attr-defined]
+        menu._act_auto = act_auto  # type: ignore[attr-defined]
+        menu._act_new = act_new  # type: ignore[attr-defined]
+        return menu
+
+    def _assign_category(self, skill_id: str, anchor: Any = None) -> None:
+        menu = self._build_assign_category_menu(skill_id)
+        if isinstance(anchor, QWidget):
+            pos = anchor.mapToGlobal(QPoint(0, anchor.height() + 4))
+        else:
+            pos = self.mapToGlobal(self.rect().center())
+
         self._suppress_deactivate = True
         try:
-            choice, ok = QInputDialog.getItem(self, "更改分类", f"将「{skill_id}」移动到：", labels, 0, False)
+            menu.raise_()
+            chosen = menu.exec(pos)
         finally:
             self._suppress_deactivate = False
-        if not ok:
+            self._restore_palette_focus()
+
+        if chosen is None:
             return
-        if choice == "恢复自动分类":
+        if chosen == menu._act_auto:  # type: ignore[attr-defined]
             self.store.set_skill_category(skill_id, "")
-        else:
-            target = next((c for c in cats if c["name"] == choice), None)
-            if target:
-                self.store.set_skill_category(skill_id, target["id"])
-        self.refresh_catalog(toast=False)
+            self.refresh_catalog(toast=False, rescan=False)
+        elif chosen == menu._act_new:  # type: ignore[attr-defined]
+            self._suppress_deactivate = True
+            try:
+                dlg = NewCategoryDialog(self, title=f"新建分类并移入「{skill_id}」")
+                accepted = dlg.exec() == QDialog.Accepted
+                name = dlg.category_name()
+            finally:
+                self._suppress_deactivate = False
+                self._restore_palette_focus()
+            if accepted and name:
+                new_cat_id = self.store.create_category(name)
+                self.store.set_skill_category(skill_id, new_cat_id)
+                self.refresh_catalog(toast=False, rescan=False)
+                self.status_lbl.setText(f"已移入新分类「{name}」")
+        elif chosen in menu._cat_actions:  # type: ignore[attr-defined]
+            target_id = menu._cat_actions[chosen]  # type: ignore[attr-defined]
+            self.store.set_skill_category(skill_id, target_id)
+            self.refresh_catalog(toast=False, rescan=False)
 
     def _edit_extra_dirs(self) -> None:
         self._suppress_deactivate = True
@@ -889,9 +1308,10 @@ class SkillPaletteWindow(QWidget):
             dlg = ExtraDirsDialog(self, self.store.get_state().get("extraDirs", []))
             if dlg.exec() == QDialog.Accepted:
                 self.store.set_extra_dirs(dlg.dirs())
-                self.refresh_catalog(toast=True)
+                self.refresh_catalog(toast=True, rescan=True)
         finally:
             self._suppress_deactivate = False
+            self._restore_palette_focus()
 
     def _on_category_context_menu(self, pos: QPoint) -> None:
         item = self.cat_list.itemAt(pos)
@@ -901,42 +1321,49 @@ class SkillPaletteWindow(QWidget):
         if not cat or cat.get("kind") != "custom":
             return
         menu = QMenu(self)
+        menu.setWindowFlags(menu.windowFlags() | Qt.WindowStaysOnTopHint)
+        menu.setStyleSheet(_POPUP_MENU_QSS)
         act_del = menu.addAction(f"删除分类「{cat['name']}」")
         self._suppress_deactivate = True
         try:
+            menu.raise_()
             chosen = menu.exec(self.cat_list.mapToGlobal(pos))
         finally:
             self._suppress_deactivate = False
+            self._restore_palette_focus()
         if chosen == act_del:
             self.store.delete_category(cat["id"])
             if self.active_category == cat["id"]:
                 self.active_category = "all"
-            self.refresh_catalog(toast=False)
+            self.refresh_catalog(toast=False, rescan=False)
 
     def _cycle_category(self, delta: int) -> None:
-        cats = self.catalog.get("categories", [])
-        if not cats:
+        cnt = self.cat_list.count()
+        if cnt <= 0:
             return
-        idx = next((i for i, c in enumerate(cats) if c["id"] == self.active_category), 0)
-        next_idx = (idx + delta) % len(cats)
-        self.active_category = cats[next_idx]["id"]
-        self._close_preview()
-        self._render_categories()
-        self._render_skills(keep_row=0)
+        cur = self.cat_list.currentRow()
+        if cur < 0:
+            cur = 0
+        self.cat_list.setCurrentRow((cur + delta) % cnt)
+
+    def _handle_return_key(self, mods: Qt.KeyboardModifiers) -> None:
+        self._insert_selected(shift=bool(mods & Qt.ShiftModifier))
 
     def eventFilter(self, obj: Any, event: QEvent) -> bool:
         if obj is self.search_input and event.type() == QEvent.KeyPress:
             key = event.key()
             mods = event.modifiers()
             if key == Qt.Key_Down:
-                cnt = self.skill_list.count()
-                if cnt > 0:
-                    self.skill_list.setCurrentRow((self.skill_list.currentRow() + 1) % cnt)
+                self._move_selection(1)
                 return True
             if key == Qt.Key_Up:
-                cnt = self.skill_list.count()
-                if cnt > 0:
-                    self.skill_list.setCurrentRow((self.skill_list.currentRow() - 1) % cnt)
+                self._move_selection(-1)
+                return True
+            if key == Qt.Key_Backspace and self._can_backspace_close():
+                if self.right_stack.currentIndex() == 1:
+                    self._close_preview()
+                else:
+                    self.hide_palette(restore_target=True)
                 return True
             if key == Qt.Key_Tab:
                 self._cycle_category(-1 if (mods & Qt.ShiftModifier) else 1)
@@ -945,13 +1372,13 @@ class SkillPaletteWindow(QWidget):
                 self._cycle_category(-1)
                 return True
             if key in (Qt.Key_Return, Qt.Key_Enter):
-                self._insert_selected(shift=bool(mods & Qt.ShiftModifier))
+                self._handle_return_key(mods)
                 return True
             if key == Qt.Key_Escape:
                 if self.right_stack.currentIndex() == 1:
                     self._close_preview()
                 else:
-                    self.hide_palette()
+                    self.hide_palette(restore_target=True)
                 return True
             if key == Qt.Key_Space and not self.search_input.text():
                 skill = self._current_skill()
@@ -966,11 +1393,11 @@ class SkillPaletteWindow(QWidget):
     def keyPressEvent(self, event) -> None:
         key = event.key()
         mods = event.modifiers()
-        if key == Qt.Key_Escape:
+        if key == Qt.Key_Escape or (key == Qt.Key_Backspace and self._can_backspace_close()):
             if self.right_stack.currentIndex() == 1:
                 self._close_preview()
             else:
-                self.hide_palette()
+                self.hide_palette(restore_target=True)
             return
         if key == Qt.Key_Tab:
             self._cycle_category(-1 if (mods & Qt.ShiftModifier) else 1)
@@ -979,7 +1406,7 @@ class SkillPaletteWindow(QWidget):
             self._cycle_category(-1)
             return
         if key in (Qt.Key_Return, Qt.Key_Enter):
-            self._insert_selected(shift=bool(mods & Qt.ShiftModifier))
+            self._handle_return_key(mods)
             return
         if key == Qt.Key_Space:
             skill = self._current_skill()
@@ -995,7 +1422,7 @@ class SkillPaletteWindow(QWidget):
                 self._on_row_action(skill["id"], "fav")
             return
         if key == Qt.Key_R and not self.search_input.hasFocus():
-            self.refresh_catalog(toast=True)
+            self.refresh_catalog(toast=True, rescan=True)
             return
         super().keyPressEvent(event)
 

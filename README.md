@@ -22,18 +22,20 @@
    pip install -r requirements.txt
    ```
 3. 启动方式：
-   - **无黑框后台驻留托盘**：双击 `launch.vbs`（或运行 `launch.bat`）
+   - **已与 Antigravity 完全关联启动（推荐）**：通过 `~/.gemini/config/mcp_config.json` 注册了零工具轻量生命周期桥接器 `mcp_bridge.py`；每次打开或重启 Antigravity 时自动拉起悬浮启动器，关闭 Antigravity 时自动退出，零模型工具开销。
+   - **手动无黑框启动**：双击 `launch.vbs`（或运行 `launch.bat`）
    - **立即弹出预览窗口**：`python app.py --show`
-   - **开机自启**：将 `launch.vbs` 的快捷方式放入 `Win + R` → `shell:startup` 文件夹即可。
 
 ## 快捷键
 
 | 快捷键 | 功能 |
 | :--- | :--- |
 | `//`（双击）或 `Alt + /` | 在 Antigravity 输入框正上方呼出面板 |
-| `↑` / `↓` | 上下选择 Skill |
+| `↑` / `↓` 或鼠标悬停 | 上下选择 Skill（悬停行自动展开「分类 / 预览 / 停用」） |
 | `Tab` / `Shift + Tab` | 切换左侧分类 |
-| `Enter` | 自动转为原生蓝色胶囊上屏 |
+| `Enter` | 将选中 Skill 转为原生蓝色胶囊上屏（无论搜索栏是否为空） |
+| `Backspace` | 搜索有字符时删除字符；**搜索栏为空时关闭面板** |
+| **单击列表行** | 直接将选中 Skill 转为原生蓝色胶囊上屏 |
 | `Shift + Enter` | 插入完整技能调用引导语 |
 | `Space` | 预览 / 关闭 `SKILL.md` 说明 |
 | `F` | 加入 / 移出「常用」分类 |
